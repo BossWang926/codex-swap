@@ -64,6 +64,7 @@ Windows、Linux/WSL2 与 macOS 下均可用快捷命令 `sw`（等同 `codex-swa
 - **状态** `~/.codex/model-states/<name>.toml`：模型最近一次使用时的完整配置，随使用自动演进
 - **切换**：切出时完整保存当前配置；切入时优先恢复目标模型状态，无状态才用模板播种
 - **登录凭据**：`auth.json` 走同一套机制 — 模板 `models/<name>.auth.json`（可选）、状态 `model-states/<name>.auth.json`。**默认托管**：切出时总是保存当前 auth 快照，切入时恢复目标快照；目标无任何 auth 记录时清空 `auth.json`（防凭据串用），切回原模型时从快照还原
+- **模型目录**：`models.json` 同套托管 — 模板 `models/<name>.models.json`（可选）、状态 `model-states/<name>.models.json`。切出时快照当前目录，切入时按 状态 > 模板 恢复；**目标无记录时保留当前 `models.json` 不动**（目录是共享资源而非凭据，不做清空）。手动导入向导支持智能关联：官方包的 `models.json` 放进模板目录即可按其中 slug 与模板 `model` 字段自动匹配（DeepSeek / 智谱等同名文件靠模型名区分），也可直接重命名为 `<模板名>.models.json`；关联是复制不是引用，之后修改裸文件不会同步已关联副本。内置 DeepSeek 向导写全局目录时同步备份为 `models/<name>.models.json`，切走再切回可恢复官方目录
 
 ## 📄 License
 

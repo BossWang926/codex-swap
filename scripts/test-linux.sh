@@ -143,6 +143,28 @@ test ! -f "$CODEX_HOME/auth.json"
 output="$(bash linux/codex-swap use gpt)"
 grep -q '登录 = 已恢复' <<< "$output"
 grep -q 'test-token-gpt-auth-grown' "$CODEX_HOME/auth.json"
+
+# === models.json 模型目录快照链路 ===
+printf '%s\n' '{ "models": [ { "slug": "gpt-5.6-terra" } ] }' > "$CODEX_HOME/models/gpt.models.json"
+printf '%s\n' '{ "models": [ { "slug": "deepseek-v4-flash" } ] }' > "$CODEX_HOME/models/deepseek.models.json"
+
+output="$(bash linux/codex-swap use deepseek)"
+grep -q '模型目录 = 已恢复' <<< "$output"
+grep -q 'deepseek-v4-flash' "$CODEX_HOME/models.json"
+
+# 切走后修改全局目录：切回时优先恢复最新快照（状态 > 模板）
+printf '%s\n' '{ "models": [ { "slug": "gpt-5.6-grown" } ] }' > "$CODEX_HOME/models.json"
+output="$(bash linux/codex-swap use gpt)"
+grep -q 'gpt-5.6-grown' "$CODEX_HOME/model-states/deepseek.models.json"
+grep -q 'gpt-5.6-terra' "$CODEX_HOME/models.json"
+output="$(bash linux/codex-swap use deepseek)"
+grep -q '模型目录 = 已恢复' <<< "$output"
+grep -q 'gpt-5.6-grown' "$CODEX_HOME/models.json"
+
+# 无 models.json 记录的模型：保留当前目录不动（非破坏性，区别于 auth 清空）
+output="$(bash linux/codex-swap use claude)"
+grep -q '模型目录 = 无记录(保留当前)' <<< "$output"
+grep -q 'gpt-5.6-grown' "$CODEX_HOME/models.json"
 output="$(printf '1\nq\nq\n' | bash linux/codex-swap 2>&1)"
 test "$(grep -o '模型切换' <<< "$output" | wc -l)" -eq 1
 
@@ -202,6 +224,8 @@ grep -q 'sk-wizard-test-key' "$wizard_home/models/deepseek.toml"
 grep -q 'deepseek-v4-flash' "$wizard_home/config.toml"
 grep -q 'deepseek-v4-flash' "$wizard_home/models.json"
 grep -q 'deepseek-v4-pro' "$wizard_home/models.json"
+grep -q '模板模型目录已备份' <<< "$output"
+grep -q 'deepseek-v4-flash' "$wizard_home/models/deepseek.models.json"
 
 # 未填 API Key：写入官方占位符 <你的 DeepSeek API Key>
 empty_home="$test_root/emptykey"
@@ -223,8 +247,23 @@ grep -q 'sk-newcfg-key' "$new_home/models/deepseek.toml"
 grep -q '测试描述' "$new_home/models/descriptions/deepseek.desc"
 grep -q 'deepseek-v4-flash' "$new_home/models.json"
 grep -q 'deepseek-v4-pro' "$new_home/models.json"
+grep -q 'deepseek-v4-pro' "$new_home/models/deepseek.models.json"
 test -f "$new_home/models/gpt.toml"
 grep -q 'gpt-5.6-terra' "$new_home/config.toml"
+
+# 导入向导：裸 models.json 按模板 model 字段智能关联（DeepSeek/智谱同名冲突靠 slug 区分）
+import_home="$test_root/importcfg"
+mkdir -p "$import_home/models" "$import_home/model-states"
+printf '%s\n' 'model = "gpt-5.6-terra"' > "$import_home/models/gpt.toml"
+printf '%s\n' 'model = "gpt-5.6-terra"' > "$import_home/config.toml"
+printf '%s\n' 'model = "glm-5.3"' 'model_provider = "zhipu"' 'model_catalog_json = "models.json"' > "$import_home/models/zhipu.toml"
+printf '%s\n' '{ "models": [ { "slug": "glm-5.3" } ] }' > "$import_home/models/models.json"
+output="$(printf 'n\n2\n\nq\n' | CODEX_HOME="$import_home" PATH="$fake_bin:$PATH" bash linux/codex-swap menu 2>&1)"
+grep -q '模型目录已关联' <<< "$output"
+grep -q 'slug 匹配 glm-5.3' <<< "$output"
+grep -q 'glm-5.3' "$import_home/models/zhipu.models.json"
+test -f "$import_home/models/models.json"
+test ! -f "$import_home/models/gpt.models.json"
 
 # 模板命名：非法名重问 → 默认名重名 → 选择重新命名 → 创建新名且不覆盖旧模板
 dup_home="$test_root/dupcfg"

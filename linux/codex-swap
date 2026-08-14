@@ -242,6 +242,26 @@ get_switch_auth() {
     echo ""
 }
 
+# === 核心：切出时快照模型目录（models.json 存在→复制；不存在→删旧状态，镜像最新实态） ===
+# 与 Windows Save-ModelCatalog 一致：状态目录始终反映真实的最新目录状态
+save_model_catalog() {
+    local name="$1"
+    mkdir -p "$STATE_DIR"
+    if [ -f "$MODELS_JSON" ]; then
+        cp "$MODELS_JSON" "$STATE_DIR/$name.models.json"
+    else
+        rm -f "$STATE_DIR/$name.models.json"
+    fi
+}
+
+# === 核心：切入时取目标模型目录源（状态优先，无状态用模板），无托管输出空 ===
+get_switch_catalog() {
+    local name="$1"
+    [ -f "$STATE_DIR/$name.models.json" ] && { echo "$STATE_DIR/$name.models.json"; return; }
+    [ -f "$MODELS_DIR/$name.models.json" ] && { echo "$MODELS_DIR/$name.models.json"; return; }
+    echo ""
+}
+
 cmd_current() {
     [ -f "$CONFIG" ] || fail "config 不存在: $CONFIG"
     printf "${BOLD_CYAN}  📦 当前生效的模型配置${C}\n"
@@ -495,11 +515,12 @@ cmd_use() {
     [ -f "$CONFIG" ] || fail "config 不存在: $CONFIG"
 
     # 0. 切换前收集旧配置信息（切换后 CONFIG 会被覆盖）
-    local old_model old_provider old_pname old_auth=0 old_lines
+    local old_model old_provider old_pname old_auth=0 old_catalog=0 old_lines
     old_model=$(get_field "$CONFIG" model)
     old_provider=$(effective_provider "$(get_field "$CONFIG" model_provider)")
     old_pname=$(get_provider_name "$CONFIG")
     [ -f "$AUTH_FILE" ] && old_auth=1
+    [ -f "$MODELS_JSON" ] && old_catalog=1
     old_lines=$(wc -l < "$CONFIG" | tr -d '[:space:]')
 
     # 1. 切出：保存源模型最新状态
@@ -509,6 +530,7 @@ cmd_use() {
         mkdir -p "$STATE_DIR"
         cp "$CONFIG" "$STATE_DIR/$src.toml"
         save_model_auth "$src"
+        save_model_catalog "$src"
     fi
     [ "$src" = "$name" ] && { say "  当前已是 ${name}，无需切换"; return; }
 
@@ -531,6 +553,17 @@ cmd_use() {
         mv "$AUTH_FILE.tmp" "$AUTH_FILE"
     elif [ -f "$AUTH_FILE" ]; then
         rm -f "$AUTH_FILE"
+    fi
+
+    # 4.5 同步模型目录 models.json（与 Windows 一致：有记录恢复，无记录保留当前）
+    # 注意：与 auth 的"无记录清空防凭据串用"语义刻意不同 — models.json 是共享目录
+    # 而非凭据，删除用户手动维护的目录不可恢复，因此非破坏性保留
+    local catalog_src
+    catalog_src="$(get_switch_catalog "$name")"
+    if [ -n "$catalog_src" ]; then
+        cp "$catalog_src" "$MODELS_JSON.tmp"
+        [ -s "$MODELS_JSON.tmp" ] || fail "原子写校验失败：模型目录临时文件为空"
+        mv "$MODELS_JSON.tmp" "$MODELS_JSON"
     fi
 
     # 5. 输出：旧配置快照 + 新配置加载（两块，虚线分隔）
@@ -566,6 +599,7 @@ cmd_use() {
     if [ -n "$src" ]; then
         printf "     快照 = %s\n" "$STATE_DIR/$src.toml"
         [ "$old_auth" -eq 1 ] && printf "     登录 = %s\n" "$STATE_DIR/$src.auth.json"
+        [ "$old_catalog" -eq 1 ] && printf "     目录 = %s\n" "$STATE_DIR/$src.models.json"
     fi
     printf "\n"
     wizard_divider
@@ -586,6 +620,11 @@ cmd_use() {
         printf "     登录 = 已恢复 🔑\n"
     else
         printf "     登录 = 无记录\n"
+    fi
+    if [ -n "$catalog_src" ]; then
+        printf "     模型目录 = 已恢复 📑\n"
+    else
+        printf "     模型目录 = 无记录(保留当前)\n"
     fi
     [ -n "$desc" ] && printf "     描述 = %s\n" "$desc"
     printf "\n  ${DGRAY}ℹ️ 重启 Codex 后生效${C}\n"
@@ -908,17 +947,88 @@ wizard_check_version() {
     return 0
 }
 
+# === 向导：智能关联模型目录（裸 models.json 的 slug 与新模板 model 字段匹配） ===
+# 主规则：models/<name>.models.json 同名关联（与 <name>.auth.json 对齐）；
+# 辅规则：目录中裸 models.json 解析 models[].slug，命中模板顶层 model 字段
+# 即复制为 <name>.models.json（关联是复制不是引用，改裸文件不会同步已关联副本）。
+# 与 Windows Invoke-AssociateModelsJson 一致：已有同名目录不覆盖（幂等），匹配失败不中断
+associate_models_json() {
+    local before="$1"
+    local tpl name current=() candidates=()
+    for tpl in "$MODELS_DIR"/*.toml; do
+        [ -f "$tpl" ] || continue
+        current+=("$(basename "$tpl" .toml)")
+    done
+    [ "${#current[@]}" -gt 0 ] || return 0
+
+    # 匹配候选：引用模型目录（model_catalog_json）且未关联的模板；
+    # 含既有模板（允许后放裸 models.json 补关联），幂等由"已关联跳过"保证
+    for name in "${current[@]}"; do
+        [ -f "$MODELS_DIR/$name.models.json" ] && continue
+        grep -q 'model_catalog_json' "$MODELS_DIR/$name.toml" && candidates+=("$name")
+    done
+    [ "${#candidates[@]}" -gt 0 ] || return 0
+
+    # 成员判断统一走 before 字符串（set -u 下不展开可能为空的数组）
+    if [ -f "$MODELS_DIR/models.json" ]; then
+        # 提取 slugs（无 jq 依赖；官方目录 slug 仅在 models[] 顶层）
+        local slugs
+        slugs=$(grep -o '"slug"[[:space:]]*:[[:space:]]*"[^"]*"' "$MODELS_DIR/models.json" | sed 's/.*"\([^"]*\)"$/\1/')
+        [ -n "$slugs" ] || return 0
+        local target model
+        for name in "${candidates[@]}"; do
+            target="$MODELS_DIR/$name.models.json"
+            [ -f "$target" ] && continue
+            model=$(get_field "$MODELS_DIR/$name.toml" model)
+            if [ -n "$model" ] && printf '\n%s\n' "$slugs" | grep -qxF "$model"; then
+                cp "$MODELS_DIR/models.json" "$target"
+                printf "  ${GREEN}✅ 模型目录已关联：${C}%s.models.json（slug 匹配 %s）\n" "$name" "$model"
+            fi
+        done
+        # 只对本次新导入（不在 before 快照中）且仍未关联的模板提示，既有模板不重复打扰
+        for name in "${candidates[@]}"; do
+            [ -f "$MODELS_DIR/$name.models.json" ] && continue
+            printf '\n%s\n' "$before" | grep -qxF "$name" && continue
+            printf "  ${YELLOW}⚠️ %s 未匹配模型目录，可重命名为 %s.models.json${C}\n" "$name" "$name"
+        done
+        return 0
+    fi
+
+    # 裸文件不存在：兜底询问是否复制当前全局目录（仅新导入模板；默认 N，放交互序列最后）
+    local unmatched=() ans
+    for name in "${candidates[@]}"; do
+        printf '\n%s\n' "$before" | grep -qxF "$name" && continue
+        unmatched+=("$name")
+    done
+    if [ "${#unmatched[@]}" -gt 0 ] && [ -f "$MODELS_JSON" ]; then
+        read -r -p "  是否复制当前模型目录作为这些模板的模型目录？[y/N] › " ans || true
+        if [ "$ans" = y ] || [ "$ans" = Y ]; then
+            for name in "${unmatched[@]}"; do
+                cp "$MODELS_JSON" "$MODELS_DIR/$name.models.json"
+                printf "  ${GREEN}✅ 模型目录已关联：${C}%s.models.json（复制自当前目录）\n" "$name"
+            done
+        fi
+    fi
+}
+
 # === 向导：打开目录引导导入用户自己的模板 ===
 wizard_import_template() {
     wizard_divider
     mkdir -p "$MODELS_DIR"
+    # 进入向导前的模板快照：智能匹配只提示本次新导入的模板（幂等关键之一）
+    local before="" tpl
+    for tpl in "$MODELS_DIR"/*.toml; do
+        [ -f "$tpl" ] || continue
+        before+="$(basename "$tpl" .toml)"$'\n'
+    done
     if command -v open >/dev/null 2>&1 || command -v xdg-open >/dev/null 2>&1; then
         open_dir "$MODELS_DIR"
         printf "  ${CYAN}已打开模板目录：${C}%s\n" "$MODELS_DIR"
     else
         printf "  ${CYAN}请打开模板目录：${C}%s\n" "$MODELS_DIR"
     fi
-    printf "  ${DGRAY}把模板 .toml 文件放进去（如有凭据可放同名 .auth.json），然后回到这里按回车${C}\n"
+    printf "  ${DGRAY}把模板 .toml 文件放进去（可配同名 .auth.json 凭据 / 模型目录），然后回到这里按回车${C}\n"
+    printf "  ${DGRAY}模型目录可命名为 <模板名>.models.json；或放官方包的 models.json 按模型名自动关联${C}\n"
     local first=true ans
     while [ -z "$(ls "$MODELS_DIR"/*.toml 2>/dev/null)" ]; do
         if [ "$first" = true ]; then
@@ -933,6 +1043,8 @@ wizard_import_template() {
         fi
     done
     printf "  ${GREEN}✅ 已检测到模板：${C}%s\n" "$(basename "$(ls "$MODELS_DIR"/*.toml 2>/dev/null | head -n1)")"
+    # 智能关联模型目录（匹配失败不影响导入主流程）
+    associate_models_json "$before"
     return 0
 }
 
@@ -946,10 +1058,11 @@ wizard_write_template() {
     printf "  ${GREEN}✅ 模板已创建：${C}%s\n" "$out"
 }
 
-# === 向导：写入模型目录 models.json ===
+# === 向导：写入模型目录 models.json（默认全局，可传参写模板副本） ===
 wizard_write_models_json() {
-    printf '%s\n' "$TEMPLATE_MODELS_JSON" > "$MODELS_JSON"
-    printf "  ${GREEN}✅ 模型目录已写入：${C}%s\n" "$MODELS_JSON"
+    local out="${1:-$MODELS_JSON}"
+    printf '%s\n' "$TEMPLATE_MODELS_JSON" > "$out"
+    printf "  ${GREEN}✅ 模型目录已写入：${C}%s\n" "$out"
 }
 
 # === 向导：内置 🐳 DeepSeek 官方配置（默认 V4-Flash 模板 + 官方 models.json） ===
@@ -1011,6 +1124,9 @@ wizard_builtin_template() {
         rm -f "$DESC_DIR/$name.desc"
     fi
     wizard_write_models_json
+    # 同步备份到模板目录：切走再切回时能恢复官方目录（关联是复制，与全局内容一致）
+    wizard_write_models_json "$MODELS_DIR/$name.models.json"
+    printf "  ${GREEN}✅ 模板模型目录已备份：${C}%s\n" "$MODELS_DIR/$name.models.json"
 
     wizard_divider
     if [ ! -f "$CONFIG" ]; then

@@ -419,6 +419,87 @@ try {
     Assert-True ($markers[$oe] -eq 'active') 'openai 单 provider 模型变化仍标 active'
 } finally { Remove-Item $tmpB -Recurse -Force -ErrorAction SilentlyContinue }
 
+Write-Host "`n=== Test 21: Save-ModelCatalog / Get-SwitchCatalog（models.json 托管） ===" -ForegroundColor Cyan
+$tmpC = Join-Path ([System.IO.Path]::GetTempPath()) ("cm-test-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmpC | Out-Null
+try {
+    $jsonFile = Join-Path $tmpC 'models.json'
+    [System.IO.File]::WriteAllText($jsonFile, '{ "models": [ { "slug": "deepseek-v4-flash" } ] }', [System.Text.UTF8Encoding]::new($false))
+    $stateDir = Join-Path $tmpC 'states'
+    Save-ModelCatalog -Name 'deepseek' -ModelsJsonPath $jsonFile -StateDir $stateDir
+    Assert-True ([System.IO.File]::Exists((Join-Path $stateDir 'deepseek.models.json'))) '目录状态已保存'
+    [System.IO.File]::WriteAllText($jsonFile, '{ "models": [ { "slug": "updated" } ] }', [System.Text.UTF8Encoding]::new($false))
+    Save-ModelCatalog -Name 'deepseek' -ModelsJsonPath $jsonFile -StateDir $stateDir
+    Assert-True (([System.IO.File]::ReadAllText((Join-Path $stateDir 'deepseek.models.json'))).Contains('updated')) '再次保存覆盖旧状态'
+    [System.IO.File]::Delete($jsonFile)
+    Save-ModelCatalog -Name 'deepseek' -ModelsJsonPath $jsonFile -StateDir $stateDir
+    Assert-True (-not [System.IO.File]::Exists((Join-Path $stateDir 'deepseek.models.json'))) '目录不存在时删除旧状态（空态镜像）'
+} finally { Remove-Item $tmpC -Recurse -Force -ErrorAction SilentlyContinue }
+
+$tmpC2 = Join-Path ([System.IO.Path]::GetTempPath()) ("cm-test-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path (Join-Path $tmpC2 'models'), (Join-Path $tmpC2 'states') | Out-Null
+try {
+    $modelsC = Join-Path $tmpC2 'models'
+    $statesC = Join-Path $tmpC2 'states'
+    [System.IO.File]::WriteAllText((Join-Path $modelsC 'gpt.models.json'), '{ "tpl": true }', [System.Text.UTF8Encoding]::new($false))
+    [System.IO.File]::WriteAllText((Join-Path $statesC 'gpt.models.json'), '{ "state": true }', [System.Text.UTF8Encoding]::new($false))
+    $a = Get-SwitchCatalog -Name 'gpt' -ModelsDir $modelsC -StateDir $statesC
+    Assert-True ($a.Source -eq 'state') '有状态时用状态'
+    Assert-True ([System.IO.File]::ReadAllText($a.Path).Contains('"state": true')) '恢复的是状态内容'
+    [System.IO.File]::Delete((Join-Path $statesC 'gpt.models.json'))
+    $b = Get-SwitchCatalog -Name 'gpt' -ModelsDir $modelsC -StateDir $statesC
+    Assert-True ($b.Source -eq 'template') '无状态用模板'
+    Assert-True ([System.IO.File]::ReadAllText($b.Path).Contains('"tpl": true')) '恢复的是模板内容'
+    $c = Get-SwitchCatalog -Name 'nonexist' -ModelsDir $modelsC -StateDir $statesC
+    Assert-True ($null -eq $c.Source) '无托管时 Source 为 $null'
+    Assert-True ($null -eq $c.Path) '无托管时 Path 为 $null'
+} finally { Remove-Item $tmpC2 -Recurse -Force -ErrorAction SilentlyContinue }
+
+Write-Host "`n=== Test 22: Invoke-AssociateModelsJson 智能关联 ===" -ForegroundColor Cyan
+$tmpA = Join-Path ([System.IO.Path]::GetTempPath()) ("cm-test-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmpA | Out-Null
+try {
+    $modelsDir = Join-Path $tmpA 'models'
+    New-Item -ItemType Directory -Path $modelsDir | Out-Null
+    # 裸 models.json（DeepSeek 官方包原文件名）+ 命中模板 + 未命中模板
+    [System.IO.File]::WriteAllText((Join-Path $modelsDir 'models.json'), '{ "models": [ { "slug": "deepseek-v4-flash" }, { "slug": "deepseek-v4-pro" } ] }', [System.Text.UTF8Encoding]::new($false))
+    $tplA = Join-Path $modelsDir 'deepseek-a.toml'
+    [System.IO.File]::WriteAllText($tplA, 'model = "deepseek-v4-flash"' + "`n" + 'model_provider = "deepseek"' + "`n" + 'model_catalog_json = "C:/x/models.json"', [System.Text.UTF8Encoding]::new($false))
+    $tplB = Join-Path $modelsDir 'zhipu-b.toml'
+    [System.IO.File]::WriteAllText($tplB, 'model = "glm-5.3"' + "`n" + 'model_provider = "zhipu"' + "`n" + 'model_catalog_json = "C:/x/models.json"', [System.Text.UTF8Encoding]::new($false))
+    # 已有关联副本的模板（内容与裸文件不同，验证不被覆盖）
+    [System.IO.File]::WriteAllText((Join-Path $modelsDir 'zhipu-b.models.json'), '{ "preset": true }', [System.Text.UTF8Encoding]::new($false))
+
+    Invoke-AssociateModelsJson -BeforeNames @() -ModelsDir $modelsDir -ModelsJsonPath (Join-Path $tmpA 'global.json')
+    Assert-True ([System.IO.File]::Exists((Join-Path $modelsDir 'deepseek-a.models.json'))) 'slug 命中模板已关联'
+    Assert-True (([System.IO.File]::ReadAllText((Join-Path $modelsDir 'deepseek-a.models.json'))).Contains('deepseek-v4-flash')) '关联副本来自裸 models.json'
+    Assert-True ([System.IO.File]::Exists((Join-Path $modelsDir 'models.json'))) '裸 models.json 保留不动'
+    Assert-True (([System.IO.File]::ReadAllText((Join-Path $modelsDir 'zhipu-b.models.json'))).Contains('"preset": true')) '已有同名目录不被覆盖（幂等）'
+
+    # 重跑（裸文件仍在、同名目录已存在）：不报错、内容不变
+    Invoke-AssociateModelsJson -BeforeNames @() -ModelsDir $modelsDir -ModelsJsonPath (Join-Path $tmpA 'global.json')
+    Assert-True (([System.IO.File]::ReadAllText((Join-Path $modelsDir 'deepseek-a.models.json'))).Contains('deepseek-v4-flash')) '重跑结果幂等'
+} finally { Remove-Item $tmpA -Recurse -Force -ErrorAction SilentlyContinue }
+
+Write-Host "`n=== Test 23: models.json 托管接线（与 Linux 一致） ===" -ForegroundColor Cyan
+Assert-True ($moduleText -match 'function Save-ModelCatalog') 'psm1 含 Save-ModelCatalog'
+Assert-True ($moduleText -match 'function Get-SwitchCatalog') 'psm1 含 Get-SwitchCatalog'
+Assert-True ($moduleText -match 'function Invoke-AssociateModelsJson') 'psm1 含 Invoke-AssociateModelsJson'
+Assert-True ($moduleText -match "'Save-ModelCatalog'") 'Save-ModelCatalog 已导出'
+Assert-True ($moduleText -match 'Save-ModelCatalog -Name \$sourceName') '切出时快照模型目录'
+Assert-True ($moduleText -match '模型目录 = 无记录\(保留当前\)') '无记录时保留当前目录（非破坏性）'
+Assert-True ($moduleText -match '模型目录 = 已恢复 📑') '有记录时输出已恢复'
+Assert-True ($moduleText -match '模板模型目录已备份') '内置向导备份模板模型目录'
+Assert-True ($moduleText -match 'slug 匹配') '智能关联输出 slug 匹配信息'
+Assert-True ($moduleText -notmatch 'Get-SwitchCatalog[^\r\n]*\)[^\r\n]*删除') '切入无记录不删除 models.json'
+$linuxText = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot '../../linux/codex-swap'), [System.Text.UTF8Encoding]::new($false))
+Assert-True ($linuxText -match 'save_model_catalog\(\)') 'Linux 含 save_model_catalog'
+Assert-True ($linuxText -match 'get_switch_catalog\(\)') 'Linux 含 get_switch_catalog'
+Assert-True ($linuxText -match 'associate_models_json\(\)') 'Linux 含 associate_models_json'
+Assert-True ($linuxText -match '模型目录 = 无记录\(保留当前\)') 'Linux 无记录文案一致'
+Assert-True ($linuxText -match '模型目录 = 已恢复 📑') 'Linux 已恢复文案一致'
+Assert-True ($linuxText -match '模板模型目录已备份') 'Linux 内置向导备份模板模型目录'
+
 Write-Host "`n=== 总结 ===" -ForegroundColor Cyan
 Write-Host "通过: $pass" -ForegroundColor Green
 Write-Host "失败: $fail" -ForegroundColor $(if ($fail -eq 0) { 'Green' } else { 'Red' })

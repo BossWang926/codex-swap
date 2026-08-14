@@ -434,6 +434,45 @@ function Get-SwitchAuth {
     return @{ Source = $null; Path = $null }
 }
 
+# === 核心：切出时快照模型目录（models.json 存在→复制；不存在→删旧状态，镜像最新实态）===
+# 与 Linux save_model_catalog 一致：状态目录始终反映真实的最新目录状态
+function Save-ModelCatalog {
+    param(
+        [Parameter(Mandatory)] [string]$Name,
+        [Parameter(Mandatory)] [string]$ModelsJsonPath,
+        [Parameter(Mandatory)] [string]$StateDir
+    )
+    if (-not [System.IO.Directory]::Exists($StateDir)) {
+        [System.IO.Directory]::CreateDirectory($StateDir) | Out-Null
+    }
+    $statePath = Join-Path $StateDir "$Name.models.json"
+    if ([System.IO.File]::Exists($ModelsJsonPath)) {
+        [System.IO.File]::Copy($ModelsJsonPath, $statePath, $true)
+    } elseif ([System.IO.File]::Exists($statePath)) {
+        [System.IO.File]::Delete($statePath)
+    }
+}
+
+# === 核心：切入时取目标模型目录源 — 状态优先，其次模板；无托管 Source 为 $null ===
+# 返回: @{ Source = 'state'|'template'|$null; Path = models.json 文件路径|$null }
+# 与 Linux get_switch_catalog 一致：只返回路径，切换时按字节级复制
+function Get-SwitchCatalog {
+    param(
+        [Parameter(Mandatory)] [string]$Name,
+        [Parameter(Mandatory)] [string]$ModelsDir,
+        [Parameter(Mandatory)] [string]$StateDir
+    )
+    $statePath = Join-Path $StateDir "$Name.models.json"
+    if ([System.IO.File]::Exists($statePath)) {
+        return @{ Source = 'state'; Path = $statePath }
+    }
+    $tplPath = Join-Path $ModelsDir "$Name.models.json"
+    if ([System.IO.File]::Exists($tplPath)) {
+        return @{ Source = 'template'; Path = $tplPath }
+    }
+    return @{ Source = $null; Path = $null }
+}
+
 # === 内置模板：🐳 DeepSeek-V4-Flash ===
 $script:TemplateDeepseek = @'
 # ============================================================
@@ -763,6 +802,7 @@ function Invoke-Use {
     $oldFp = Get-CurrentFingerprint -ConfigPath $script:ConfigPath
     $oldPname = Get-ProviderDisplayName -Path $script:ConfigPath
     $oldAuthExists = [System.IO.File]::Exists($script:AuthPath)
+    $oldCatalogExists = [System.IO.File]::Exists($script:ModelsJson)
     $oldLines = ([regex]::Matches($oldContent, '\n')).Count
 
     # 1. 切出：找出当前 config 对应的源模型，把最新状态完整存下
@@ -771,6 +811,7 @@ function Invoke-Use {
     if ($null -ne $sourceName) {
         Save-ModelState -Name $sourceName -ConfigPath $script:ConfigPath -StateDir $script:StateDir
         Save-ModelAuth -Name $sourceName -AuthPath $script:AuthPath -StateDir $script:StateDir
+        Save-ModelCatalog -Name $sourceName -ModelsJsonPath $script:ModelsJson -StateDir $script:StateDir
     }
 
     # 2. 目标已激活：无需切换
@@ -816,6 +857,24 @@ function Invoke-Use {
         [System.IO.File]::Delete($script:AuthPath)
     }
 
+    # 5.5 同步模型目录 models.json（与 Linux 一致：有记录恢复，无记录保留当前）
+    # 注意：与 auth 的"无记录清空防凭据串用"语义刻意不同 — models.json 是共享目录
+    # 而非凭据，删除用户手动维护的目录不可恢复，因此非破坏性保留
+    $catalog = Get-SwitchCatalog -Name $Name -ModelsDir $script:ModelsDir -StateDir $script:StateDir
+    if ($null -ne $catalog.Source) {
+        $catalogTmp = "$($script:ModelsJson).tmp"
+        try {
+            [System.IO.File]::Copy($catalog.Path, $catalogTmp, $true)
+            if ((Get-Item -LiteralPath $catalogTmp).Length -eq 0) {
+                throw "原子写校验失败：模型目录临时文件为空"
+            }
+            [System.IO.File]::Move($catalogTmp, $script:ModelsJson, $true)
+        } catch {
+            if ([System.IO.File]::Exists($catalogTmp)) { [System.IO.File]::Delete($catalogTmp) }
+            throw
+        }
+    }
+
     # 6. 输出：旧配置快照 + 新配置加载（两块，虚线分隔，与 Linux cmd_use 一致）
     $mode = if ($switch.Source -eq 'state') { '状态恢复' } else { '模板初始化' }
     $lineCount = [regex]::Matches($newContent, '\n').Count
@@ -858,6 +917,9 @@ function Invoke-Use {
         if ($oldAuthExists) {
             Write-ColorOutput "     登录 = $(Join-Path $script:StateDir "$sourceName.auth.json")" White
         }
+        if ($oldCatalogExists) {
+            Write-ColorOutput "     目录 = $(Join-Path $script:StateDir "$sourceName.models.json")" White
+        }
     }
     Write-ColorOutput "" White
     Write-WizardDivider
@@ -893,6 +955,11 @@ function Invoke-Use {
         Write-ColorOutput "     登录 = 已恢复 🔑" White
     } else {
         Write-ColorOutput "     登录 = 无记录" White
+    }
+    if ($null -ne $catalog.Source) {
+        Write-ColorOutput "     模型目录 = 已恢复 📑" White
+    } else {
+        Write-ColorOutput "     模型目录 = 无记录(保留当前)" White
     }
     if (-not [string]::IsNullOrWhiteSpace($newDesc)) {
         Write-ColorOutput "     描述 = $newDesc" White
@@ -985,12 +1052,82 @@ function Write-ModelsJsonFile {
     return $Path
 }
 
+# === 向导：智能关联模型目录（裸 models.json 的 slug 与新模板 model 字段匹配） ===
+# 主规则：models/<name>.models.json 同名关联（与 <name>.auth.json 对齐）；
+# 辅规则：目录中裸 models.json 解析 models[].slug，命中模板顶层 model 字段
+# 即复制为 <name>.models.json（关联是复制不是引用，改裸文件不会同步已关联副本）。
+# 与 Linux associate_models_json 一致：已有同名目录不覆盖（幂等），匹配失败不中断
+function Invoke-AssociateModelsJson {
+    param(
+        [AllowEmptyCollection()] [string[]]$BeforeNames = @(),
+        [Parameter(Mandatory)] [string]$ModelsDir,
+        [Parameter(Mandatory)] [string]$ModelsJsonPath
+    )
+    $current = @(Get-ChildItem -Path $ModelsDir -Filter '*.toml' -ErrorAction SilentlyContinue | ForEach-Object { $_.BaseName })
+    if ($current.Count -eq 0) { return }
+    # 本次新导入的模板 = 当前清单 - 进入向导前的快照（仅用于警告与 y/N 提示范围，
+    # 避免重复运行向导时对既有模板反复提示）
+    $newNames = @($current | Where-Object { $BeforeNames -notcontains $_ })
+
+    # 匹配候选：引用模型目录（model_catalog_json）且未关联的模板；
+    # 含既有模板（允许后放裸 models.json 补关联），幂等由"已关联跳过"保证
+    $candidates = [System.Collections.Generic.List[string]]::new()
+    foreach ($n in $current) {
+        $tpl = Join-Path $ModelsDir "$n.toml"
+        if ([System.IO.File]::Exists((Join-Path $ModelsDir "$n.models.json"))) { continue }
+        $tplContent = [System.IO.File]::ReadAllText($tpl, [System.Text.UTF8Encoding]::new($false))
+        if ($tplContent -match 'model_catalog_json') { $candidates.Add($n) }
+    }
+    if ($candidates.Count -eq 0) { return }
+
+    $barePath = Join-Path $ModelsDir 'models.json'
+    if ([System.IO.File]::Exists($barePath)) {
+        # 解析 slugs（解析失败静默跳过智能匹配，防手改坏 JSON 卡死向导）
+        $slugs = @()
+        try {
+            $parsed = ([System.IO.File]::ReadAllText($barePath, [System.Text.UTF8Encoding]::new($false)) | ConvertFrom-Json)
+            # @() 包裹：单模型时 .models 不是数组，统一按集合处理
+            $slugs = @($parsed.models | ForEach-Object { $_.slug })
+        } catch { $slugs = @() }
+        if ($slugs.Count -eq 0) { return }
+
+        foreach ($n in $candidates) {
+            $fp = Get-TemplateFingerprint -Path (Join-Path $ModelsDir "$n.toml")
+            if (-not [string]::IsNullOrWhiteSpace($fp.Model) -and $slugs -contains $fp.Model) {
+                [System.IO.File]::Copy($barePath, (Join-Path $ModelsDir "$n.models.json"), $true)
+                Write-ColorOutput "  ✅ 模型目录已关联：$n.models.json（slug 匹配 $($fp.Model)）" Green
+            }
+        }
+        # 只对本次新导入且仍未关联的模板提示（既有模板不重复打扰）
+        foreach ($n in $candidates) {
+            if ($newNames -contains $n -and -not [System.IO.File]::Exists((Join-Path $ModelsDir "$n.models.json"))) {
+                Write-ColorOutput "  ⚠️ $n 未匹配模型目录，可重命名为 $n.models.json" Yellow
+            }
+        }
+        return
+    }
+
+    # 裸文件不存在：兜底询问是否复制当前全局目录（仅新导入模板；默认 N，放交互序列最后）
+    $unmatched = @($candidates | Where-Object { $newNames -contains $_ })
+    if ($unmatched.Count -gt 0 -and [System.IO.File]::Exists($ModelsJsonPath)) {
+        $ans = Read-Host '  是否复制当前模型目录作为这些模板的模型目录？[y/N] › '
+        if ($ans -eq 'y' -or $ans -eq 'Y') {
+            foreach ($n in $unmatched) {
+                [System.IO.File]::Copy($ModelsJsonPath, (Join-Path $ModelsDir "$n.models.json"), $true)
+                Write-ColorOutput "  ✅ 模型目录已关联：$n.models.json（复制自当前目录）" Green
+            }
+        }
+    }
+}
+
 # === 向导：打开目录引导导入用户自己的模板 ===
 function Invoke-ImportTemplate {
     Write-WizardDivider
     if (-not [System.IO.Directory]::Exists($script:ModelsDir)) {
         [System.IO.Directory]::CreateDirectory($script:ModelsDir) | Out-Null
     }
+    # 进入向导前的模板快照：智能匹配只处理本次新导入的模板（幂等关键之一）
+    $beforeNames = @(Get-ChildItem -Path $script:ModelsDir -Filter '*.toml' -ErrorAction SilentlyContinue | ForEach-Object { $_.BaseName })
     if ($script:IsWindowsPlatform) {
         # 与 Linux xdg-open 降级一致：打开失败只提示手动打开，不中断
         try {
@@ -1002,7 +1139,8 @@ function Invoke-ImportTemplate {
     } else {
         Write-ColorOutput "  请打开模板目录: $($script:ModelsDir)" DarkGray
     }
-    Write-ColorOutput "把模板 .toml 文件放进去（如有凭据可放同名 .auth.json），然后回到这里按回车" DarkGray
+    Write-ColorOutput "把模板 .toml 文件放进去（可配同名 .auth.json 凭据 / 模型目录），然后回到这里按回车" DarkGray
+    Write-ColorOutput "模型目录可命名为 <模板名>.models.json；或放官方包的 models.json 按模型名自动关联" DarkGray
     $first = $true
     while ((Get-ChildItem -Path $script:ModelsDir -Filter '*.toml' -ErrorAction SilentlyContinue).Count -eq 0) {
         $prompt = if ($first) { '放入后按回车继续，q 取消' } else { '目录仍为空，放入后按回车，q 取消' }
@@ -1015,6 +1153,8 @@ function Invoke-ImportTemplate {
     }
     $firstTpl = Get-ChildItem -Path $script:ModelsDir -Filter '*.toml' | Select-Object -First 1
     Write-ColorOutput "✅ 已检测到模板: $($firstTpl.Name)" Green
+    # 智能关联模型目录（匹配失败不影响导入主流程）
+    Invoke-AssociateModelsJson -BeforeNames $beforeNames -ModelsDir $script:ModelsDir -ModelsJsonPath $script:ModelsJson
     return $true
 }
 
@@ -1068,6 +1208,9 @@ function Invoke-BuiltinTemplate {
     Write-ColorOutput "  ✅ 模板已创建：$path" Green
     $jsonPath = Write-ModelsJsonFile -Path $script:ModelsJson
     Write-ColorOutput "  ✅ 模型目录已写入：$jsonPath" Green
+    # 同步备份到模板目录：切走再切回时能恢复官方目录（关联是复制，与全局内容一致）
+    $tplJsonPath = Write-ModelsJsonFile -Path (Join-Path $script:ModelsDir "$name.models.json")
+    Write-ColorOutput "  ✅ 模板模型目录已备份：$tplJsonPath" Green
 
     Write-WizardDivider
     if (-not [System.IO.File]::Exists($script:ConfigPath)) {
@@ -1670,6 +1813,9 @@ Export-ModuleMember -Function @(
     'Get-SwitchContent',
     'Save-ModelAuth',
     'Get-SwitchAuth',
+    'Save-ModelCatalog',
+    'Get-SwitchCatalog',
+    'Invoke-AssociateModelsJson',
     'Compare-Version',
     'Get-DisplayWidth',
     'Get-CodexHome',
